@@ -61,7 +61,7 @@ def pad_or_trim(waveform: torch.Tensor, max_length: int,
 def normalize_waveform(waveform: torch.Tensor, eps: float = 1e-5) -> torch.Tensor:
     """Z-score 归一化，std < eps 时只去均值。"""
     mean = waveform.mean()
-    std = waveform.std()
+    std = waveform.std() if waveform.numel() > 1 else 0
     return (waveform - mean) / std if std >= eps else waveform - mean
 
 
@@ -82,6 +82,17 @@ def preprocess_waveform(waveform: torch.Tensor,
     return wav
 
 
+def read_waveform(file_path: str, target_sr: int) -> torch.Tensor:
+    try:
+        y, _ = librosa.load(file_path, sr=target_sr, mono=True)
+        wav = torch.from_numpy(y).unsqueeze(0)
+        if not wav.numel() or not torch.isfinite(wav).all():
+            raise ValueError("empty or non-finite audio")
+        return wav
+    except Exception as exc:
+        raise RuntimeError(f"无法读取音频 {file_path}: {exc}") from exc
+
+
 def load_and_preprocess(file_path: str,
                         target_sr: int = DEFAULT_SR,
                         max_length: int = DEFAULT_MAX_LENGTH,
@@ -90,15 +101,7 @@ def load_and_preprocess(file_path: str,
                         random_offset: bool = False,
                         resampler_cache: Optional[dict] = None
                         ) -> Tuple[torch.Tensor, bool]:
-    """从文件加载并预处理音频。失败时返回 (零张量, False)。"""
-    try:
-        # 使用 librosa 加载，直接在加载时实现重采样和转单声道
-        y, sr = librosa.load(file_path, sr=target_sr, mono=True)
-        wav = torch.from_numpy(y).unsqueeze(0)  # Shape [1, T]
-        wav = pad_or_trim(wav, max_length, center=center_crop, random_offset=random_offset)
-        if normalize:
-            wav = normalize_waveform(wav)
-        return wav, True
-    except Exception as e:
-        print(f"[audio_utils] 加载失败 {file_path}: {e}")
-        return torch.zeros(1, max_length), False
+    """读取失败时抛出含文件名的异常，保留成功时的二元组接口。"""
+    wav = read_waveform(file_path, target_sr)
+    return preprocess_waveform(wav, target_sr, target_sr, max_length,
+                               normalize, center_crop, random_offset), True

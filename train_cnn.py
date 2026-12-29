@@ -16,7 +16,7 @@ from utils.augmentation import AudioAugmentation, AudioSMOTE, configure_augmenta
 from utils.utils import worker_init_fn, NAME_TO_WIDTH
 from utils.training import WarmupCosineScheduler, FocalLoss, mixup_criterion
 from utils.model_utils import (
-    EMA, reshape_input, batch_extract_features,
+    EMA, inference_weights, read_checkpoint, reshape_input, batch_extract_features,
     evaluate_per_class, run_inference, get_logits,
 )
 from utils.logger import TrainingLogger, CheckpointManager
@@ -26,7 +26,7 @@ from models.dymn import get_model as get_dymn
 
 def _prepare_input(x, args, dataset):
     """波形 → 频谱特征 → reshape 到 [B, C, H, W]。"""
-    if args.augment and x.dim() == 3 and x.shape[1] == 1:
+    if x.dim() == 3 and x.shape[1] == 1:
         return batch_extract_features(x, dataset)
     return reshape_input(x)
 
@@ -229,36 +229,30 @@ def train(args):
     # 恢复检查点
     start_epoch = 0
     if args.resume_checkpoint:
-        try:
-            start_epoch = ckpt_mgr.resume(
-                args.resume_checkpoint, model, device, optimizer, scheduler, ema)
-        except Exception as e:
-            logger.log(f"恢复失败: {e}，从头开始")
+        start_epoch = ckpt_mgr.resume(
+            args.resume_checkpoint, model, device, optimizer, scheduler, ema)
 
     # 训练循环
-    patience_counter = 0
+    patience_counter = max(0, start_epoch - ckpt_mgr.best_epoch - 1)
     start_time = time.time()
     logger.log(f"开始训练，epochs={args.epochs}，patience={args.patience}")
 
     for epoch in range(start_epoch, args.epochs):
         t0 = time.time()
         model.train()
-        train_loss_list, train_correct, train_total = [], 0, 0
+        loss_sum, train_correct, train_total = 0.0, 0, 0
 
         for x, y in tqdm(train_loader, desc=f"Epoch {epoch+1}/{args.epochs}",
                          leave=False):
             x, y = x.to(device), y.to(device)
 
             # Mixup（仅在波形阶段）
-            if args.augment and args.mixup:
-                try:
-                    x, ya, yb, lam = augmenter.apply_augmentations_to_waveforms(
-                        x, y, apply_mixup=True, mixup_alpha=args.mixup_alpha)
-                except Exception as e:
-                    logger.log(f"Mixup 失败: {e}")
-                    ya = yb = y; lam = 1.0
+            if args.augment:
+                x, ya, yb, lam = augmenter.apply_augmentations_to_waveforms(
+                    x, y, apply_mixup=args.mixup, mixup_alpha=args.mixup_alpha)
             else:
-                ya = yb = y; lam = 1.0
+                ya = yb = y
+                lam = 1.0
 
             # 波形 → 频谱图
             x = _prepare_input(x, args, train_dataset)
@@ -280,7 +274,7 @@ def train(args):
             else:
                 train_correct += (preds_batch == y).sum().item()
             train_total += y.size(0)
-            train_loss_list.append(loss.detach().cpu().item())
+            loss_sum += loss.item() * y.size(0)
 
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
@@ -291,7 +285,7 @@ def train(args):
                 ema.update()
 
         train_acc = train_correct / train_total if train_total else 0
-        train_loss = float(np.mean(train_loss_list))
+        train_loss = loss_sum / train_total
         scheduler.step()
         current_lr = scheduler.get_last_lr()[0]
 
@@ -380,16 +374,9 @@ def train(args):
 def export_model_weights(checkpoint_path, output_path=None, export_ema=True):
     """从完整检查点中单独导出权重文件。"""
     try:
-        ckpt = torch.load(checkpoint_path, map_location='cpu')
-        if export_ema and 'ema_state_dict' in ckpt:
-            weights = ckpt['ema_state_dict'].get('shadow', ckpt['ema_state_dict'])
-            tag = 'ema'
-        elif 'model_state_dict' in ckpt:
-            weights = ckpt['model_state_dict']
-            tag = 'model'
-        else:
-            weights = ckpt
-            tag = 'weights'
+        ckpt = read_checkpoint(checkpoint_path)
+        weights, key = inference_weights(ckpt, export_ema)
+        tag = {'ema_state_dict': 'ema', 'model_state_dict': 'model', 'raw': 'weights'}[key]
         if output_path is None:
             base = os.path.splitext(checkpoint_path)[0]
             output_path = f"{base}_{tag}_exported.pt"

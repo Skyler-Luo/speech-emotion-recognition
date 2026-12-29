@@ -1,7 +1,7 @@
 import os
 from collections import Counter
 from typing import Dict, List, Literal, Optional, Tuple, Union, Callable
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 import multiprocessing
 
 import numpy as np
@@ -10,7 +10,7 @@ import torchaudio.transforms as T
 from torch.utils.data import Dataset
 from tqdm import tqdm
 
-from utils.audio_utils import load_and_preprocess, pad_or_trim
+from utils.audio_utils import read_waveform, pad_or_trim, normalize_waveform
 from utils.config import (
     EMOTION_LABEL_MAP,
     DEFAULT_SR, DEFAULT_MAX_LENGTH,
@@ -91,8 +91,12 @@ class EmotionDataset(Dataset):
                  return_waveform: bool = False,
                  # CNN-BiLSTM 模式参数
                  win_length: int = 2048,
-                 max_frames: int = 300):
+                 max_frames: int = 300,
+                 pad_waveform: bool = True,
+                 preload_timeout: float = 30.0):
 
+        self.pad_waveform = pad_waveform
+        self.preload_timeout = preload_timeout
         self.dataset_dir = dataset_dir
         self.mode = mode
         self.target_sr = target_sr
@@ -103,8 +107,7 @@ class EmotionDataset(Dataset):
         self.cache_features = cache_features and not preload  # 只在按需模式下缓存
         # 使用线程池数量：I/O密集型任务，线程更合适
         self.num_workers = num_workers if num_workers > 0 else min(8, (multiprocessing.cpu_count() or 1) + 4)
-        self._resamplers: Dict[Tuple[int, int], T.Resample] = {}
-        self._feature_cache: Dict[int, torch.Tensor] = {}  # 特征缓存
+        self._feature_cache: Dict[int, Union[torch.Tensor, Dict[str, torch.Tensor]]] = {}  # 特征缓存
 
         # Spectrogram 模式
         self.feature_type = feature_type
@@ -115,7 +118,7 @@ class EmotionDataset(Dataset):
         self.n_mfcc = n_mfcc
         self.n_fft = n_fft
         self.hop_length = hop_length
-        self.win_length = win_length
+        self.win_length = min(win_length, n_fft)
         self.max_frames = max_frames
 
         # 初始化特征提取器
@@ -164,147 +167,40 @@ class EmotionDataset(Dataset):
         for emotion, n in sorted(counts.items()):
             print(f"  {emotion}: {n}")
     
-    def _preload_all_data(self, show_progress: bool = True):
-        """预加载所有数据到内存（CPU内存）中，使用线程池加速。
-        
-        使用线程池而非多进程，原因：
-        1. I/O密集型任务（读取音频文件），线程池更高效
-        2. 避免 Linux/Windows 服务器上 PyTorch + multiprocessing 的兼容性与卡死问题
-        3. 无需序列化数据，更稳定
-        """
-        print(f"\n[EmotionDataset] 开始预加载 {len(self.file_list)} 个文件到内存...")
-        print(f"[EmotionDataset] 使用 {self.num_workers} 个线程并行加载")
-        
-        # 限制 PyTorch 内部线程数，防止多线程预加载时发生 CPU 资源过度竞争而卡死
-        old_threads = torch.get_num_threads()
-        torch.set_num_threads(1)
-        
+    def _preload_all_data(self, show_progress: bool):
+        """Cache uncropped audio. Limit outstanding reads and fail on timeout."""
+        import time
+        self.preloaded_data = [None] * len(self)
+        pool = ThreadPoolExecutor(max_workers=self.num_workers)
+        pending = {}
+        remaining = iter(range(len(self)))
+
+        def submit():
+            idx = next(remaining, None)
+            if idx is not None:
+                future = pool.submit(read_waveform, self.file_list[idx], self.target_sr)
+                pending[future] = (idx, time.monotonic() + self.preload_timeout)
+
         try:
-            self.preloaded_data = [None] * len(self.file_list)
-            
-            def load_single(idx):
-                """加载单个文件（线程安全，带超时保护）"""
-                try:
-                    wav, ok = load_and_preprocess(
-                        self.file_list[idx],
-                        target_sr=self.target_sr,
-                        max_length=self.max_length,
-                        normalize=self.normalize,
-                        center_crop=True,  # 预加载时使用中心裁剪，更稳定
-                        random_offset=False,
-                        resampler_cache=None,  # 每个线程独立
-                    )
-                    return idx, wav, ok, None
-                except Exception as e:
-                    # 捕获任何异常，避免整个加载过程卡死
-                    print(f"\n[警告] 文件 {self.file_list[idx]} 加载失败: {str(e)}")
-                    # 返回零张量作为占位
-                    dummy_wav = torch.zeros(1, self.max_length, dtype=torch.float32)
-                    return idx, dummy_wav, False, str(e)
-            
-            # 使用线程池并行加载
-            if self.num_workers > 1:
-                with ThreadPoolExecutor(max_workers=self.num_workers) as executor:
-                    # 提交所有任务，设置超时
-                    futures = {executor.submit(load_single, idx): idx 
-                              for idx in range(len(self.file_list))}
-                    
-                    # 收集结果，添加超时保护
-                    if show_progress:
-                        with tqdm(total=len(self.file_list), desc="加载数据") as pbar:
-                            for future in as_completed(futures, timeout=None):
-                                try:
-                                    idx, wav, ok, error = future.result(timeout=30)  # 单个文件最多30秒
-                                    if not ok:
-                                        self.failed_indices.append(idx)
-                                        if error and len(self.failed_indices) <= 5:  # 只打印前5个错误
-                                            print(f"\n[错误] 索引 {idx}: {error}")
-                                    self.preloaded_data[idx] = wav
-                                    pbar.update(1)
-                                except TimeoutError:
-                                    idx = futures[future]
-                                    print(f"\n[超时] 文件 {self.file_list[idx]} 加载超时（>30秒），跳过")
-                                    self.failed_indices.append(idx)
-                                    self.preloaded_data[idx] = torch.zeros(1, self.max_length, dtype=torch.float32)
-                                    pbar.update(1)
-                                except Exception as e:
-                                    idx = futures[future]
-                                    print(f"\n[异常] 索引 {idx} 处理失败: {str(e)}")
-                                    self.failed_indices.append(idx)
-                                    self.preloaded_data[idx] = torch.zeros(1, self.max_length, dtype=torch.float32)
-                                    pbar.update(1)
-                    else:
-                        for future in as_completed(futures, timeout=None):
-                            try:
-                                idx, wav, ok, error = future.result(timeout=30)
-                                if not ok:
-                                    self.failed_indices.append(idx)
-                                self.preloaded_data[idx] = wav
-                            except (TimeoutError, Exception) as e:
-                                idx = futures[future]
-                                self.failed_indices.append(idx)
-                                self.preloaded_data[idx] = torch.zeros(1, self.max_length, dtype=torch.float32)
-            else:
-                # 单线程模式
-                iterator = tqdm(range(len(self.file_list)), desc="加载数据") if show_progress else range(len(self.file_list))
-                for idx in iterator:
-                    idx, wav, ok, error = load_single(idx)
-                    if not ok:
-                        self.failed_indices.append(idx)
-                    self.preloaded_data[idx] = wav
+            for _ in range(min(len(self), self.num_workers)):
+                submit()
+            with tqdm(total=len(self), desc="加载数据", disable=not show_progress) as bar:
+                while pending:
+                    idx, deadline = min(pending.values(), key=lambda item: item[1])
+                    done, _ = wait(pending, timeout=max(0, deadline - time.monotonic()),
+                                   return_when=FIRST_COMPLETED)
+                    if not done:
+                        raise TimeoutError(f"音频加载超时: {self.file_list[idx]}")
+                    for future in done:
+                        i, _ = pending.pop(future)
+                        audio = future.result()
+                        if not self.random_offset and audio.size(-1) > self.max_length:
+                            audio = pad_or_trim(audio, self.max_length).clone()
+                        self.preloaded_data[i] = audio
+                        bar.update()
+                        submit()
         finally:
-            torch.set_num_threads(old_threads)
-        
-        # 根据模式处理数据
-        if self.mode == 'cnn_bilstm':
-            # 需要提取 MFCC+谱特征
-            print("[EmotionDataset] 提取 MFCC 特征...")
-            from models.cnn_bilstm import extract_baseline_feature
-            
-            processed_data = []
-            iterator = tqdm(range(len(self.preloaded_data)), desc="提取特征") if show_progress else range(len(self.preloaded_data))
-            
-            for idx in iterator:
-                wav = self.preloaded_data[idx]
-                try:
-                    feat = extract_baseline_feature(
-                        wav,
-                        sample_rate=self.target_sr,
-                        n_mfcc=self.n_mfcc,
-                        n_fft=self.n_fft,
-                        hop_length=self.hop_length,
-                        win_length=self.win_length,
-                        max_len=self.max_frames,
-                        mfcc_transform=self.mfcc_transform,
-                    )
-                    processed_data.append(feat)
-                except Exception as e:
-                    print(f"\n[警告] 索引 {idx} 特征提取失败: {str(e)}")
-                    # 使用零特征占位
-                    dummy_feat = torch.zeros((self.max_frames, self.n_mfcc + 2), dtype=torch.float32)
-                    processed_data.append(dummy_feat)
-                    if idx not in self.failed_indices:
-                        self.failed_indices.append(idx)
-            
-            self.preloaded_data = processed_data
-        
-        # 统计信息
-        success_count = len(self.file_list) - len(self.failed_indices)
-        fail_rate = len(self.failed_indices) / len(self.file_list) * 100 if self.file_list else 0
-        
-        print(f"[EmotionDataset] 预加载完成！")
-        print(f"  成功: {success_count}/{len(self.file_list)} ({100-fail_rate:.2f}%)")
-        if self.failed_indices:
-            print(f"  失败: {len(self.failed_indices)} 个文件")
-            if len(self.failed_indices) <= 10:
-                print(f"  失败文件列表:")
-                for idx in self.failed_indices:
-                    print(f"    - {self.file_list[idx]}")
-        
-        # 计算内存占用
-        total_bytes = sum(d.element_size() * d.nelement() for d in self.preloaded_data if d is not None)
-        memory_mb = total_bytes / (1024 ** 2)
-        print(f"  内存占用: {memory_mb:.2f} MB")
+            pool.shutdown(wait=False, cancel_futures=True)
 
     def __len__(self) -> int:
         return len(self.file_list)
@@ -317,22 +213,17 @@ class EmotionDataset(Dataset):
         return [self.file_list[idx] for idx in self.failed_indices]
 
     def _load_waveform(self, idx: int) -> Tuple[torch.Tensor, int]:
-        """加载波形数据。"""
-        if self.preload and self.preloaded_data is not None:
-            data = self.preloaded_data[idx].clone()
-            label = int(self.labels[idx])
-            return data, label
-        else:
-            wav, ok = load_and_preprocess(
-                self.file_list[idx],
-                target_sr=self.target_sr,
-                max_length=self.max_length,
-                normalize=self.normalize,
-                center_crop=not self.random_offset,
-                random_offset=self.random_offset,
-                resampler_cache=self._resamplers,
-            )
-            return wav, int(self.labels[idx])
+        wav = (self.preloaded_data[idx] if self.preload
+               else read_waveform(self.file_list[idx], self.target_sr))
+        length = self.max_length
+        if self.mode == 'waveform' and not self.pad_waveform:
+            length = min(length, wav.size(-1))
+        wav = pad_or_trim(wav, length, random_offset=self.random_offset)
+        if self.normalize:
+            wav = normalize_waveform(wav)
+        elif self.preload:
+            wav = wav.clone()
+        return wav, int(self.labels[idx])
 
     def extract_features(self, waveform: torch.Tensor
                          ) -> Union[torch.Tensor, Dict[str, torch.Tensor]]:
@@ -360,65 +251,33 @@ class EmotionDataset(Dataset):
         """批量特征提取（spectrogram 模式）"""
         return self.extract_features(waveforms)
     
+    @staticmethod
+    def _clone_features(features):
+        if isinstance(features, dict):
+            return {k: v.clone() for k, v in features.items()}
+        return features.clone()
+
     def __getitem__(self, idx: int):
-        """根据模式返回不同格式的数据。"""
-        if self.mode == 'waveform':
-            # SSL 模式：返回原始波形
-            waveform, label = self._load_waveform(idx)
+        cache = (self.cache_features and not self.random_offset and
+                 self.augmenter is None and not self.return_waveform)
+        if cache and idx in self._feature_cache:
+            return self._clone_features(self._feature_cache[idx]), int(self.labels[idx])
+
+        waveform, label = self._load_waveform(idx)
+        if self.mode == 'waveform' or self.return_waveform:
             return waveform, label
-        
-        elif self.mode == 'cnn_bilstm':
-            # CNN-BiLSTM 模式：返回特征序列
-            if self.preload and self.preloaded_data is not None:
-                # 预加载时已经提取了特征
-                feat = self.preloaded_data[idx].clone()
-                label = int(self.labels[idx])
-            else:
-                # 按需模式：先检查缓存
-                if self.cache_features and idx in self._feature_cache:
-                    feat = self._feature_cache[idx].clone()
-                    label = int(self.labels[idx])
-                else:
-                    # 实时提取特征
-                    from models.cnn_bilstm import extract_baseline_feature
-                    wav, label = self._load_waveform(idx)
-                    feat = extract_baseline_feature(
-                        wav,
-                        sample_rate=self.target_sr,
-                        n_mfcc=self.n_mfcc,
-                        n_fft=self.n_fft,
-                        hop_length=self.hop_length,
-                        win_length=self.win_length,
-                        max_len=self.max_frames,
-                        mfcc_transform=self.mfcc_transform,
-                    )
-                    # 缓存特征（训练时不缓存，避免随机性问题）
-                    if self.cache_features and not self.random_offset:
-                        self._feature_cache[idx] = feat.clone()
-            return feat, label
-        
-        else:  # spectrogram 模式
-            # 如果启用缓存且没有数据增强，先检查缓存
-            if (self.cache_features and not self.preload and 
-                self.augmenter is None and not self.return_waveform and 
-                idx in self._feature_cache):
-                return self._feature_cache[idx].clone(), int(self.labels[idx])
-            
-            waveform, label = self._load_waveform(idx)
-
-            if self.return_waveform:
-                return waveform, label
-
-            # 应用增强
+        if self.mode == 'cnn_bilstm':
+            from models.cnn_bilstm import extract_baseline_feature
+            features = extract_baseline_feature(
+                waveform, sample_rate=self.target_sr, n_mfcc=self.n_mfcc,
+                n_fft=self.n_fft, hop_length=self.hop_length,
+                win_length=self.win_length, max_len=self.max_frames,
+                mfcc_transform=self.mfcc_transform)
+        else:
             if self.augmenter is not None:
                 waveform = self.augmenter.apply_wave_augmentations(waveform)
                 waveform = pad_or_trim(waveform, self.max_length)
-
             features = self.extract_features(waveform)
-            
-            # 缓存特征（仅在无增强且非训练模式时）
-            if (self.cache_features and not self.preload and 
-                self.augmenter is None and not self.random_offset):
-                self._feature_cache[idx] = features.clone()
-            
-            return features, label
+        if cache:
+            self._feature_cache[idx] = self._clone_features(features)
+        return features, label

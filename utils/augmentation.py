@@ -6,6 +6,7 @@ import torchaudio
 import torchaudio.transforms as T
 from torch.utils.data import TensorDataset, DataLoader
 
+from utils.audio_utils import pad_or_trim
 from utils.model_utils import batch_extract_features
 
 
@@ -118,26 +119,21 @@ class AudioAugmentation:
         if random.random() < 0.5 or waveform.dim() != 2:
             return waveform
         rate = random.uniform(*rate_range)
-        device = waveform.device
-        try:
-            spec = T.Spectrogram()(waveform.cpu())
-            stretched = T.TimeStretch(hop_length=256, fixed_rate=rate)(spec)
-            result = T.GriffinLim(n_fft=400, hop_length=256)(stretched)
-            return result.to(device)
-        except Exception:
-            return waveform
+        import librosa
+        result = librosa.effects.time_stretch(waveform.cpu().numpy(), rate=rate)
+        return torch.from_numpy(result).to(waveform.device)
 
     def pitch_shift(self, waveform: torch.Tensor,
                     n_steps_range: tuple = (-3, 3)) -> torch.Tensor:
         if random.random() < 0.5 or waveform.dim() != 2:
             return waveform
         n_steps = random.uniform(*n_steps_range)
-        device = waveform.device
-        try:
-            return T.PitchShift(sample_rate=self.sample_rate,
-                                n_steps=n_steps)(waveform.cpu()).to(device)
-        except Exception:
-            return waveform
+        # Fractional semitones can create enormous rational resampling kernels.
+        import librosa
+        result = librosa.effects.pitch_shift(
+            waveform.cpu().numpy(), sr=self.sample_rate, n_steps=n_steps,
+            res_type='soxr_hq')
+        return torch.from_numpy(result).to(waveform.device)
 
     def adjust_volume(self, waveform: torch.Tensor,
                       gain_db_range: tuple = (-6, 6)) -> torch.Tensor:
@@ -308,18 +304,10 @@ class AudioAugmentation:
           有 targets，无 mixup → (waveforms, targets, targets, 1.0)
           无 targets          → waveforms
         """
-        augmented = []
-        for i in range(waveforms.shape[0]):
-            try:
-                augmented.append(self.apply_wave_augmentations(waveforms[i:i + 1]))
-            except Exception as e:
-                print(f"[augmentation] 波形增强错误: {e}")
-                augmented.append(waveforms[i:i + 1])
-        try:
-            waveforms = torch.cat(augmented, dim=0)
-        except Exception as e:
-            print(f"[augmentation] 合并增强波形错误: {e}")
-
+        waveforms = torch.stack([
+            pad_or_trim(self.apply_wave_augmentations(wav), wav.size(-1))
+            for wav in waveforms
+        ])
         if apply_mixup and targets is not None:
             try:
                 return self.mixup(waveforms, targets, mixup_alpha)

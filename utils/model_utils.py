@@ -47,73 +47,90 @@ class EMA:
         self.backup = sd['backup']
 
 
-def load_state_from_checkpoint(ckpt: dict, model: nn.Module,
-                                prefer_ema: bool = True) -> str:
-    """从检查点字典向模型加载权重，优先加载 EMA shadow 权重。
+def read_checkpoint(path, map_location='cpu'):
+    """Older training runs stored sklearn metrics as NumPy floating scalars."""
+    import pickle
+    try:
+        return torch.load(path, map_location=map_location, weights_only=True)
+    except pickle.UnpicklingError as exc:
+        if 'multiarray.scalar' not in str(exc):
+            raise
+    # Keep the restricted unpickler enabled for legacy checkpoints too.
+    from numpy.core.multiarray import scalar
+    with torch.serialization.safe_globals([
+        scalar, np.dtype, type(np.dtype('float64')), type(np.dtype('float32')),
+    ]):
+        return torch.load(path, map_location=map_location, weights_only=True)
 
-    Returns:
-        实际使用的权重键名（用于日志）
-    """
+
+def inference_weights(ckpt, prefer_ema=True):
+    """Keep frozen parameters and buffers, replacing only EMA parameters."""
+    if 'model_state_dict' not in ckpt:
+        return ckpt, 'raw'
+    import copy
+    state = copy.copy(ckpt['model_state_dict'])
+    if 'args' in ckpt:
+        # Preserve a directly loadable state_dict, including its module versions.
+        from collections import OrderedDict
+        metadata = dict(getattr(state, '_metadata', {}))
+        metadata[''] = {**metadata.get('', {}), 'ser_args': ckpt['args']}
+        state = OrderedDict(state)
+        state._metadata = metadata
     if prefer_ema and 'ema_state_dict' in ckpt:
-        state = ckpt['ema_state_dict']
-        state = state.get('shadow', state)
-        model.load_state_dict(state)
-        return 'ema_state_dict'
+        ema = ckpt['ema_state_dict']
+        state.update(ema.get('shadow', ema))
+        return state, 'ema_state_dict'
+    return state, 'model_state_dict'
 
-    if 'model_state_dict' in ckpt:
-        model.load_state_dict(ckpt['model_state_dict'])
-        return 'model_state_dict'
 
-    model.load_state_dict(ckpt)
-    return 'raw'
+def load_state_from_checkpoint(ckpt, model, prefer_ema=True):
+    state, key = inference_weights(ckpt, prefer_ema)
+    model.load_state_dict(state)
+    return key
 
 
 def build_model_from_checkpoint(checkpoint_path: str, device,
-                                 num_classes: int = None) -> Tuple[nn.Module, str]:
-    """从检查点路径完整构建并加载 mn/dymn 模型。
-
-    Args:
-        checkpoint_path: .pt 文件路径
-        device:          目标设备
-        num_classes:     分类头类别数，None 时从 config 读取
-
-    Returns:
-        (model, used_key)  model 已置 eval 并移至 device
-    """
+                                num_classes: int = None) -> Tuple[nn.Module, str]:
+    from utils.config import NUM_CLASSES
     from utils.utils import NAME_TO_WIDTH
-    from models.mn import get_model as get_mobilenet
-    from models.dymn import get_model as get_dymn
+    from models.mn import get_model as mobilenet
+    from models.dymn import get_model as dymn
 
-    if num_classes is None:
-        from utils.config import NUM_CLASSES
-        num_classes = NUM_CLASSES
-
-    ckpt = torch.load(checkpoint_path, map_location=device)
-
-    if 'args' in ckpt:
-        a = ckpt['args']
-        model_name = a.get('model_name', 'dymn20_as')
-        pretrained = a.get('pretrained', False)
-        width = NAME_TO_WIDTH(model_name) if pretrained else a.get('model_width', 1.0)
-        if model_name.startswith('dymn'):
-            model = get_dymn(
-                width_mult=width, pretrained_name=None,
-                pretrain_final_temp=a.get('pretrain_final_temp', 1.0),
-                num_classes=num_classes,
-            )
+    state, key = inference_weights(read_checkpoint(checkpoint_path))
+    args = getattr(state, '_metadata', {}).get('', {}).get('ser_args', {})
+    name = args.get('model_name')
+    classes = num_classes or NUM_CLASSES
+    if not name:
+        # Legacy CNN state_dicts have no preprocessing information.
+        if 'backbone.classifier.1.0.weight' in state:
+            name = 'efficientnet_b0' if state['backbone.classifier.1.0.weight'].size(1) == 1280 else 'efficientnet_b5'
+        elif 'classifier.5.weight' in state:
+            name = 'dymn' if 'layers.0.depth_conv.weight' in state else 'mn'
         else:
-            model = get_mobilenet(
-                width_mult=width, pretrained_name=None,
-                head_type=a.get('head_type', 'mlp'),
-                se_dims=a.get('se_dims', 'c'),
-                num_classes=num_classes,
-            )
+            raise ValueError('无法识别 CNN 权重，请提供包含模型配置的完整 CNN 检查点')
+    if name.startswith('efficientnet'):
+        from models.efficientnet import get_model
+        model = get_model(num_classes=classes, pretrained=False,
+                          variant=name.split('_')[-1] if '_' in name else 'b5',
+                          dropout=args.get('dropout', 0.3))
     else:
-        model = get_dymn(width_mult=1.0, pretrained_name=None,
-                         num_classes=num_classes)
-
-    used_key = load_state_from_checkpoint(ckpt, model)
-    return model.to(device).eval(), used_key
+        width = args.get('model_width', 1.0)
+        if args.get('pretrained'):
+            width = NAME_TO_WIDTH(name)
+        elif not args:
+            width = state['classifier.5.weight'].size(1) / 1280
+        if name.startswith('dymn'):
+            temp = args.get('pretrain_final_temp', 1.0) if args.get('pretrained', True) else 30.0
+            model = dymn(width_mult=width, num_classes=classes, T_max=temp)
+        elif name.startswith('mn'):
+            model = mobilenet(width_mult=width, num_classes=classes,
+                              head_type=args.get('head_type', 'mlp'),
+                              se_dims=args.get('se_dims', 'c'))
+        else:
+            raise ValueError(f'不支持的 CNN 模型: {name}')
+    model.load_state_dict(state)
+    model.ser_args = args
+    return model.to(device).eval(), key
 
 
 def reshape_input(x: torch.Tensor) -> torch.Tensor:
@@ -129,7 +146,7 @@ def reshape_input(x: torch.Tensor) -> torch.Tensor:
     if x.dim() == 4:
         return x
     if x.dim() == 3:
-        return x.unsqueeze(1) if x.shape[0] > x.shape[1] else x
+        return x.unsqueeze(1)
     raise ValueError(f"reshape_input: 不支持的维度 {x.shape}")
 
 
@@ -163,19 +180,20 @@ def run_inference(model: nn.Module, loader, criterion, device,
         prepare_input_fn: 可选的输入预处理函数 fn(x) → x，
                           为 None 时直接调用 reshape_input
     """
+    model.eval()
     all_targets, all_outputs, losses = [], [], []
     with torch.no_grad():
         for x, y in tqdm(loader, desc=desc):
             x, y = x.to(device), y.to(device)
             x = prepare_input_fn(x) if prepare_input_fn else reshape_input(x)
             logits = get_logits(model(x))
-            losses.append(criterion(logits, y).item())
+            losses.append(criterion(logits, y).item() * y.size(0))
             all_targets.append(y.cpu().numpy())
             all_outputs.append(logits.cpu().numpy())
 
     targets = np.concatenate(all_targets)
     preds = np.argmax(np.concatenate(all_outputs), axis=1)
-    return targets, preds, float(np.mean(losses))
+    return targets, preds, sum(losses) / len(targets)
 
 
 def evaluate_per_class(model: nn.Module, loader, criterion, device,
@@ -200,10 +218,10 @@ def evaluate_per_class(model: nn.Module, loader, criterion, device,
     )
 
     acc = metrics.accuracy_score(targets, preds)
-    f1 = metrics.f1_score(targets, preds, average='macro')
-    prec = metrics.precision_score(targets, preds, average='macro')
-    rec = metrics.recall_score(targets, preds, average='macro')
-    cm = metrics.confusion_matrix(targets, preds)
+    f1 = metrics.f1_score(targets, preds, average='macro', zero_division=0)
+    prec = metrics.precision_score(targets, preds, average='macro', zero_division=0)
+    rec = metrics.recall_score(targets, preds, average='macro', zero_division=0)
+    cm = metrics.confusion_matrix(targets, preds, labels=list(EMOTION_LABEL_MAP.values()))
 
     # 用 classification_report 一次性拿所有类别指标，避免逐类重复调用
     report = metrics.classification_report(

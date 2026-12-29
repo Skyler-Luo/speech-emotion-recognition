@@ -23,8 +23,10 @@ class AttentivePool(nn.Module):
         self.fc1 = nn.Linear(hidden, hidden // 2)
         self.fc2 = nn.Linear(hidden // 2, 1)
 
-    def forward(self, h: torch.Tensor) -> torch.Tensor:
+    def forward(self, h: torch.Tensor, attention_mask=None) -> torch.Tensor:
         a = self.fc2(torch.tanh(self.fc1(h))).squeeze(-1)  # [B, T]
+        if attention_mask is not None:
+            a = a.masked_fill(~attention_mask.bool(), float("-inf"))
         a = torch.softmax(a, dim=1).unsqueeze(-1)  # [B, T, 1]
         return (h * a).sum(dim=1)  # [B, C]
 
@@ -91,9 +93,13 @@ class HuBERT_SER(nn.Module):
     def _pooling(self, h: torch.Tensor,
                  attention_mask: torch.Tensor = None) -> torch.Tensor:
         if self._pool_type == 'stat':
-            return torch.cat([h.mean(1), h.std(1)], dim=-1)
-        elif self._pool_type == 'attn':
-            return self.pool(h)
+            if attention_mask is None:
+                return torch.cat([h.mean(1), h.std(1, unbiased=h.size(1) > 1)], dim=-1)
+            mask = attention_mask.unsqueeze(-1).float()
+            count = mask.sum(1).clamp_min(1)
+            mean = (h * mask).sum(1) / count
+            variance = ((h - mean[:, None]).square() * mask).sum(1) / (count - 1).clamp_min(1)
+            return torch.cat([mean, variance.clamp_min(1e-12).sqrt()], dim=-1)
         else:
             return self.pool(h, attention_mask)
 
@@ -112,6 +118,9 @@ class HuBERT_SER(nn.Module):
             return_dict=True,
         )
         h = outputs.last_hidden_state  # [B, T_feat, 768]
+        if attention_mask is not None:
+            attention_mask = self.encoder._get_feature_vector_attention_mask(
+                h.size(1), attention_mask)
         embed = self._pooling(h, attention_mask)
         logits = self.classifier(embed)
         return logits, embed

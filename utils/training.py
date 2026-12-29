@@ -27,7 +27,9 @@ class WarmupCosineScheduler(_LRScheduler):
     
     def __init__(self, optimizer, warmup_epochs, max_epochs,
                  warmup_start_lr=1e-6, eta_min=1e-6, last_epoch=-1):
-        self.warmup_epochs = warmup_epochs
+        if max_epochs < 1 or warmup_epochs < 0:
+            raise ValueError("Invalid number of epochs")
+        self.warmup_epochs = min(warmup_epochs, max_epochs - 1)
         self.max_epochs = max_epochs
         self.warmup_start_lr = warmup_start_lr
         self.eta_min = eta_min
@@ -80,27 +82,13 @@ class FocalLoss(nn.Module):
         Returns:
             focal loss
         """
-        # 计算交叉熵损失
-        ce_loss = F.cross_entropy(inputs, targets,
-                                  weight=self.class_weights, reduction='none')
-        
-        # 处理 NaN 和 Inf
-        if torch.isnan(ce_loss).any() or torch.isinf(ce_loss).any():
-            ce_loss = torch.nan_to_num(ce_loss, nan=1.0, posinf=10.0, neginf=0.0)
-        
-        # 计算概率
-        pt = torch.exp(-ce_loss.clamp(-20, 20))
-        
-        # 应用 focal 权重
-        if self.alpha is not None:
-            alpha_t = torch.clamp(self.alpha[targets], 0.05, 0.95)
-            focal = alpha_t * (1 - pt) ** self.gamma * ce_loss
-        else:
-            focal = (1 - pt) ** self.gamma * ce_loss
-        
-        # 再次处理 NaN 和 Inf
-        focal = torch.nan_to_num(focal, nan=1.0, posinf=10.0, neginf=0.0)
-        
+        ce = F.cross_entropy(inputs, targets, reduction='none')
+        focal = (1 - torch.exp(-ce)).pow(self.gamma) * ce
+        for weight in (self.class_weights, self.alpha):
+            if weight is not None:
+                w = torch.as_tensor(weight, device=inputs.device, dtype=ce.dtype)
+                focal = focal * (w if w.ndim == 0 else w[targets])
+
         # 归约
         if self.reduction == 'mean':
             return focal.mean()

@@ -19,12 +19,21 @@ def main(args):
               else torch.device('cpu'))
     print(f"设备: {device}")
 
+    print(f"加载检查点: {args.weights}")
+    model, used_key = build_model_from_checkpoint(
+        args.weights, device, num_classes=NUM_CLASSES)
+    print(f"使用权重键: {used_key}")
+
+    def feature_arg(key, default):
+        value = getattr(args, key)
+        return model.ser_args.get(key, default) if value is None else value
+
     dataset = EmotionDataset(
         dataset_dir=args.data_dir,
-        feature_type=args.feature_type,
-        max_length=args.max_length,
-        n_mels=args.n_mels,
-        hop_length=args.hop_length,
+        feature_type=feature_arg('feature_type', 'mel_spectrogram'),
+        max_length=feature_arg('max_length', 3 * 32000),
+        n_mels=feature_arg('n_mels', 128),
+        hop_length=feature_arg('hop_length', 320),
         normalize=True,
         random_offset=False,
         return_waveform=False,
@@ -33,11 +42,6 @@ def main(args):
     loader = DataLoader(
         dataset, batch_size=args.batch_size, shuffle=False,
         num_workers=args.num_workers, worker_init_fn=worker_init_fn)
-
-    print(f"加载检查点: {args.weights}")
-    model, used_key = build_model_from_checkpoint(
-        args.weights, device, num_classes=NUM_CLASSES)
-    print(f"使用权重键: {used_key}")
 
     criterion = nn.CrossEntropyLoss()
     t0 = time.time()
@@ -74,10 +78,10 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='情感分类模型评估')
     parser.add_argument('--weights', type=str, required=True)
     parser.add_argument('--data_dir', type=str, default='datasets/emotion/val')
-    parser.add_argument('--feature_type', type=str, default='mel_spectrogram')
-    parser.add_argument('--n_mels', type=int, default=128)
-    parser.add_argument('--hop_length', type=int, default=320)
-    parser.add_argument('--max_length', type=int, default=3 * 32000)
+    parser.add_argument('--feature_type', type=str, default=None)
+    parser.add_argument('--n_mels', type=int, default=None)
+    parser.add_argument('--hop_length', type=int, default=None)
+    parser.add_argument('--max_length', type=int, default=None)
     parser.add_argument('--batch_size', type=int, default=32)
     parser.add_argument('--num_workers', type=int, default=4)
     parser.add_argument('--cuda', action='store_true', default=True)

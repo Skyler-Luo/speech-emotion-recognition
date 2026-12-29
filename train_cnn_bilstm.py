@@ -31,14 +31,14 @@ def _quick_eval(model, loader, criterion, device, logger):
         for x, y in tqdm(loader, desc='验证', leave=False):
             x, y = x.to(device), y.to(device)
             logits = _get_logits(model(x))
-            losses.append(criterion(logits, y).item())
+            losses.append(criterion(logits, y).item() * y.size(0))
             all_targets.append(y.cpu().numpy())
             all_preds.append(logits.argmax(1).cpu().numpy())
     targets = np.concatenate(all_targets)
     preds = np.concatenate(all_preds)
     acc = metrics.accuracy_score(targets, preds)
     f1 = metrics.f1_score(targets, preds, average='macro')
-    loss = float(np.mean(losses))
+    loss = sum(losses) / len(all_targets)
 
     logger.log(f"  验证 → 准确率: {acc*100:.2f}%  宏F1: {f1*100:.2f}%  Loss: {loss:.4f}")
     for emotion, eidx in EMOTION_LABEL_MAP.items():
@@ -177,21 +177,18 @@ def train(args):
     # 恢复检查点
     start_epoch = 0
     if args.resume_checkpoint:
-        try:
-            start_epoch = ckpt_mgr.resume(
-                args.resume_checkpoint, model, device, optimizer, scheduler, ema)
-        except Exception as e:
-            logger.log(f"恢复失败: {e}，从头开始")
+        start_epoch = ckpt_mgr.resume(
+            args.resume_checkpoint, model, device, optimizer, scheduler, ema)
 
     # 训练循环
-    patience_counter = 0
+    patience_counter = max(0, start_epoch - ckpt_mgr.best_epoch - 1)
     start_time = time.time()
     logger.log(f"开始训练，epochs={args.epochs}，patience={args.patience}")
 
     for epoch in range(start_epoch, args.epochs):
         t0 = time.time()
         model.train()
-        train_loss_list, train_correct, train_total = [], 0, 0
+        loss_sum, train_correct, train_total = 0.0, 0, 0
 
         for x, y in tqdm(train_loader, desc=f"Epoch {epoch+1}/{args.epochs}",
                          leave=False):
@@ -202,7 +199,7 @@ def train(args):
 
             train_correct += (logits.argmax(1) == y).sum().item()
             train_total += y.size(0)
-            train_loss_list.append(loss.detach().cpu().item())
+            loss_sum += loss.item() * y.size(0)
 
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
@@ -212,7 +209,7 @@ def train(args):
                 ema.update()
 
         train_acc = train_correct / train_total if train_total else 0
-        train_loss = float(np.mean(train_loss_list))
+        train_loss = loss_sum / train_total
         scheduler.step()
         current_lr = scheduler.get_last_lr()[0]
 

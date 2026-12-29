@@ -56,7 +56,7 @@ def _evaluate(model, loader, criterion, device, logger, desc='评估'):
         for wav, attn, y in tqdm(loader, desc=desc, leave=False):
             wav, attn, y = wav.to(device), attn.to(device), y.to(device)
             logits, _ = model(wav, attn)
-            losses.append(criterion(logits, y).item())
+            losses.append(criterion(logits, y).item() * y.size(0))
             all_targets.extend(y.cpu().numpy())
             all_preds.extend(logits.argmax(1).cpu().numpy())
 
@@ -64,7 +64,7 @@ def _evaluate(model, loader, criterion, device, logger, desc='评估'):
     all_preds = np.array(all_preds)
     acc = metrics.accuracy_score(all_targets, all_preds)
     f1 = metrics.f1_score(all_targets, all_preds, average='macro')
-    avg_loss = float(np.mean(losses))
+    avg_loss = sum(losses) / len(all_targets)
 
     logger.log(f"  验证 → 准确率: {acc*100:.2f}%  宏F1: {f1*100:.2f}%  Loss: {avg_loss:.4f}")
     for emotion, eidx in EMOTION_LABEL_MAP.items():
@@ -136,12 +136,12 @@ def _train(model, train_loader, val_loader, args, device,
 
             if ema:
                 ema.update()
-            total_loss += loss.item()
+            total_loss += loss.item() * y.size(0)
             n_correct += (logits.argmax(1) == y).sum().item()
             n_total += y.size(0)
 
         train_acc = n_correct / n_total if n_total else 0
-        train_loss = total_loss / len(train_loader)
+        train_loss = total_loss / n_total
         cur_lr = scheduler.get_last_lr()[0]
 
         if ema:
@@ -165,7 +165,7 @@ def _train(model, train_loader, val_loader, args, device,
         logger.log_epoch(epoch, epoch_metrics)
 
         is_best = ckpt_mgr.update(
-            epoch=epoch,
+            epoch=epoch - 1,
             model=model,
             optimizer=optimizer,
             scheduler=scheduler,
@@ -176,7 +176,7 @@ def _train(model, train_loader, val_loader, args, device,
         )
 
         if not is_best:
-            patience_counter = epoch - ckpt_mgr.best_epoch
+            patience_counter = epoch - 1 - ckpt_mgr.best_epoch
             if patience_counter >= args.patience:
                 logger.log(f"  早停！{args.patience} 轮内 F1 无提升")
                 break
@@ -185,7 +185,7 @@ def _train(model, train_loader, val_loader, args, device,
     h, r = divmod(total, 3600); m, s = divmod(r, 60)
     logger.log(
         f"训练结束  用时 {int(h):02d}h{int(m):02d}m{int(s):02d}s | "
-        f"最佳 val_f1={ckpt_mgr.best_value:.4f} @ epoch {ckpt_mgr.best_epoch}"
+        f"最佳 val_f1={ckpt_mgr.best_value:.4f} @ epoch {ckpt_mgr.best_epoch+1}"
     )
     return ckpt_mgr.best_value
 
@@ -228,7 +228,7 @@ def train(args):
 
     train_dataset = EmotionDataset(
         dataset_dir=args.train_dir,
-        mode='waveform',
+        mode='waveform', pad_waveform=False, normalize=False,
         target_sr=args.target_sr,
         max_length=int(args.max_sec * args.target_sr),
         random_offset=True,
@@ -237,7 +237,7 @@ def train(args):
     )
     val_dataset = EmotionDataset(
         dataset_dir=args.val_dir,
-        mode='waveform',
+        mode='waveform', pad_waveform=False, normalize=False,
         target_sr=args.target_sr,
         max_length=int(args.max_sec * args.target_sr),
         random_offset=False,
